@@ -6,6 +6,14 @@
     <Nullable>disable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\AetherRange\FfxivDataSource.cs" Link="FfxivDataSource.cs" />
+    <Compile Include="..\AetherRange\PlayerDistance.cs" Link="PlayerDistance.cs" />
+    <Compile Include="..\AetherRange\OverlayForm.cs" Link="OverlayForm.cs" />
+    <Compile Include="..\AetherRange\NativeMethods.cs" Link="NativeMethods.cs" />
+    <Compile Include="..\AetherRange\JobCatalog.cs" Link="JobCatalog.cs" />
+    <EmbeddedResource Include="..\AetherRange\Assets\Jobs\*.png" LogicalName="SocialDistance.Assets.Jobs.%(Filename)%(Extension)" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
     <Compile Include="..\AetherRange\Localization.cs" Link="Localization.cs" />
     <Compile Include="..\AetherRange\SemVersion.cs" Link="SemVersion.cs" />
     <Compile Include="..\AetherRange\UpdateModels.cs" Link="UpdateModels.cs" />

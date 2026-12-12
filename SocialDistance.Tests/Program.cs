@@ -11,8 +11,11 @@ internal static class Program
 {
     private static int failures;
 
-    private static void Main()
+    [STAThread]
+    private static void Main(string[] args)
     {
+        if (args.Contains("--benchmark")) { PlayerPipelineTests.Benchmark(); return; }
+        PlayerPipelineTests.Run();
         Equal("ja", Localization.ResolveInitialLanguage("", "ja-JP"), "OS Japanese");
         Equal("zh-CN", Localization.ResolveInitialLanguage(null, "zh-Hans"), "OS Chinese");
         Equal("ko", Localization.ResolveInitialLanguage("", "ko-KR"), "OS Korean");

@@ -4,6 +4,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 
 namespace SocialDistance
@@ -14,14 +15,7 @@ namespace SocialDistance
         private MethodInfo getPlayerId;
         private MethodInfo getCombatants;
         private MethodInfo getProcess;
-        private Type combatantType;
-        private PropertyInfo idProperty;
-        private PropertyInfo typeProperty;
-        private PropertyInfo jobProperty;
-        private PropertyInfo nameProperty;
-        private PropertyInfo xProperty;
-        private PropertyInfo yProperty;
-        private PropertyInfo zProperty;
+        private readonly Dictionary<Type, CombatantReader> readers = new Dictionary<Type, CombatantReader>();
 
         public string LastError { get; private set; }
 
@@ -63,6 +57,7 @@ namespace SocialDistance
                     return false;
                 }
 
+                readers.Clear();
                 LastError = null;
                 return true;
             }
@@ -92,55 +87,67 @@ namespace SocialDistance
         public IList<PlayerDistance> ReadPlayers(int maxRows, int maxDistance)
         {
             if (repository == null && !TryConnect())
-                return new List<PlayerDistance>();
+                return Array.Empty<PlayerDistance>();
 
             try
             {
                 var selfId = Convert.ToUInt32(getPlayerId.Invoke(repository, null));
                 var items = getCombatants.Invoke(repository, null) as IEnumerable;
                 if (selfId == 0 || items == null)
-                    return new List<PlayerDistance>();
+                    return Array.Empty<PlayerDistance>();
 
+                if (maxRows <= 0) return Array.Empty<PlayerDistance>();
+
+                // The repository can return a single-use enumerable, with self anywhere.
+                // Keep only player references for this tick, never the previous frame's actors.
                 object self = null;
-                var snapshot = new List<object>();
+                var snapshot = new List<object>(Math.Min(512, (items as ICollection)?.Count ?? 0));
                 foreach (var item in items)
                 {
-                    if (item == null)
-                        continue;
-
-                    EnsureCombatantProperties(item.GetType());
-                    snapshot.Add(item);
-                    if (GetUInt(idProperty, item) == selfId)
+                    if (item == null) continue;
+                    var reader = ReaderFor(item);
+                    if (reader.Id(item) == selfId)
                         self = item;
+                    else if (reader.Kind(item) == 1)
+                        snapshot.Add(item);
                 }
 
-                if (self == null)
-                    return new List<PlayerDistance>();
+                if (self == null || snapshot.Count == 0) return Array.Empty<PlayerDistance>();
+                var own = ReaderFor(self);
+                var selfX = own.X(self);
+                var selfY = own.Y(self);
+                var selfZ = own.Z(self);
+                var result = new List<PlayerDistance>(Math.Min(maxRows, snapshot.Count));
 
-                var selfX = GetFloat(xProperty, self);
-                var selfY = GetFloat(yProperty, self);
-                var selfZ = GetFloat(zProperty, self);
+                foreach (var item in snapshot)
+                {
+                    var reader = ReaderFor(item);
+                    var x = reader.X(item);
+                    var y = reader.Y(item);
+                    var z = reader.Z(item);
+                    var distance = Distance3D(selfX, selfY, selfZ, x, y, z);
+                    // Keep the original float comparison (also rejects NaN).
+                    if (!(distance <= maxDistance)) continue;
+                    var full = result.Count == maxRows;
+                    if (full && distance > result[maxRows - 1].Distance) continue;
 
-                var result = snapshot
-                    .Where(item => GetUInt(idProperty, item) != selfId)
-                    .Where(item => GetByte(typeProperty, item) == 1)
-                    .Select(item => new PlayerDistance
-                    {
-                        Id = GetUInt(idProperty, item),
-                        JobId = GetInt(jobProperty, item),
-                        Name = Convert.ToString(nameProperty.GetValue(item, null)),
-                        X = GetFloat(xProperty, item),
-                        Y = GetFloat(yProperty, item),
-                        Z = GetFloat(zProperty, item),
-                        Distance = Distance3D(selfX, selfY, selfZ,
-                            GetFloat(xProperty, item), GetFloat(yProperty, item), GetFloat(zProperty, item))
-                    })
-                    .Where(player => !string.IsNullOrWhiteSpace(player.Name))
-                    .Where(player => player.Distance <= maxDistance)
-                    .OrderBy(player => player.Distance)
-                    .ThenBy(player => player.Name, StringComparer.OrdinalIgnoreCase)
-                    .Take(maxRows)
-                    .ToList();
+                    var name = reader.Name(item);
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    var position = InsertionIndex(result, distance, name);
+                    if (position == maxRows) continue;
+
+                    // Reuse only an evicted row from this tick, never a published row.
+                    var row = full ? result[maxRows - 1] : new PlayerDistance();
+                    if (full) result.RemoveAt(maxRows - 1);
+                    row.Id = reader.Id(item);
+                    row.JobId = reader.Job(item);
+                    row.Name = name;
+                    row.X = x;
+                    row.Y = y;
+                    row.Z = z;
+                    row.Distance = distance;
+                    result.Insert(position, row);
+                }
 
                 for (var index = 0; index < result.Count; index++)
                 {
@@ -163,31 +170,75 @@ namespace SocialDistance
             {
                 LastError = ex.GetBaseException().Message;
                 repository = null;
-                return new List<PlayerDistance>();
+                return Array.Empty<PlayerDistance>();
             }
         }
 
-        private void EnsureCombatantProperties(Type type)
+        // Upper bound preserves source order for names equal under OrdinalIgnoreCase.
+        private static int InsertionIndex(List<PlayerDistance> rows, float distance, string name)
         {
-            if (combatantType == type)
-                return;
-
-            combatantType = type;
-            idProperty = RequiredProperty(type, "ID");
-            typeProperty = RequiredProperty(type, "type");
-            jobProperty = RequiredProperty(type, "Job");
-            nameProperty = RequiredProperty(type, "Name");
-            xProperty = RequiredProperty(type, "PosX");
-            yProperty = RequiredProperty(type, "PosY");
-            zProperty = RequiredProperty(type, "PosZ");
+            int low = 0, high = rows.Count;
+            while (low < high)
+            {
+                var mid = low + (high - low) / 2;
+                var row = rows[mid];
+                if (row.Distance < distance || (row.Distance == distance &&
+                    StringComparer.OrdinalIgnoreCase.Compare(row.Name, name) <= 0))
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+            return low;
         }
 
-        private static PropertyInfo RequiredProperty(Type type, string name)
+        private CombatantReader ReaderFor(object actor)
         {
-            var property = type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
-            if (property == null)
-                throw new MissingMemberException(type.FullName, name);
-            return property;
+            var type = actor.GetType();
+            CombatantReader reader;
+            if (!readers.TryGetValue(type, out reader))
+            {
+                reader = new CombatantReader(type);
+                readers.Add(type, reader);
+            }
+            return reader;
+        }
+
+        // Resolve the plugin's runtime data model once per type. Normal numeric
+        // getters avoid boxing; unusual property types retain Convert semantics.
+        private sealed class CombatantReader
+        {
+            internal readonly Func<object, uint> Id;
+            internal readonly Func<object, byte> Kind;
+            internal readonly Func<object, int> Job;
+            internal readonly Func<object, string> Name;
+            internal readonly Func<object, float> X, Y, Z;
+
+            internal CombatantReader(Type type)
+            {
+                Id = Getter<uint>(type, "ID", Convert.ToUInt32);
+                Kind = Getter<byte>(type, "type", Convert.ToByte);
+                Job = Getter<int>(type, "Job", Convert.ToInt32);
+                Name = Getter<string>(type, "Name", Convert.ToString);
+                X = Getter<float>(type, "PosX", Convert.ToSingle);
+                Y = Getter<float>(type, "PosY", Convert.ToSingle);
+                Z = Getter<float>(type, "PosZ", Convert.ToSingle);
+            }
+
+            private static Func<object, T> Getter<T>(Type type, string name, Func<object, T> convert)
+            {
+                var property = type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                if (property == null) throw new MissingMemberException(type.FullName, name);
+                var item = Expression.Parameter(typeof(object), "actor");
+                Expression value = Expression.Property(Expression.Convert(item, type), property);
+                if (value.Type != typeof(T))
+                {
+                    if (value.Type == typeof(byte) && typeof(T) == typeof(int))
+                        value = Expression.Convert(value, typeof(int));
+                    else
+                        value = Expression.Invoke(Expression.Constant(convert), Expression.Convert(value, typeof(object)));
+                }
+                return Expression.Lambda<Func<object, T>>(value, item).Compile();
+            }
         }
 
         internal static float Distance3D(float ax, float ay, float az, float bx, float by, float bz)
@@ -197,10 +248,5 @@ namespace SocialDistance
             var dz = az - bz;
             return (float)Math.Sqrt((dx * dx) + (dy * dy) + (dz * dz));
         }
-
-        private static uint GetUInt(PropertyInfo property, object value) => Convert.ToUInt32(property.GetValue(value, null));
-        private static int GetInt(PropertyInfo property, object value) => Convert.ToInt32(property.GetValue(value, null));
-        private static byte GetByte(PropertyInfo property, object value) => Convert.ToByte(property.GetValue(value, null));
-        private static float GetFloat(PropertyInfo property, object value) => Convert.ToSingle(property.GetValue(value, null));
     }
 }

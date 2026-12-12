@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Linq;
 using System.Windows.Forms;
 
 namespace SocialDistance
@@ -14,7 +13,19 @@ namespace SocialDistance
         private const int FooterHeight = 10;
         private const int ResizeBorder = 7;
         private readonly Color transparencyColor = Color.FromArgb(1, 2, 3);
-        private IList<PlayerDistance> players = new List<PlayerDistance>();
+        private IList<PlayerDistance> players = Array.Empty<PlayerDistance>();
+        private readonly Font distanceFont = new Font("Segoe UI Semibold", 9.3f, FontStyle.Bold);
+        private readonly Font regularNameFont = new Font("Segoe UI Semibold", 9f, FontStyle.Regular);
+        private readonly Font alertNameFont = new Font("Segoe UI Semibold", 9f, FontStyle.Bold);
+        private readonly StringFormat nameFormat = new StringFormat
+        {
+            Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap
+        };
+        private readonly StringFormat numberFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
         private bool locked;
         private decimal alertDistance = 5m;
         private bool alertAllPlayers;
@@ -154,25 +165,68 @@ namespace SocialDistance
 
         public void SetPlayers(IList<PlayerDistance> newPlayers)
         {
-            players = newPlayers ?? new List<PlayerDistance>();
-            Invalidate();
+            var previous = players;
+            players = newPlayers ?? Array.Empty<PlayerDistance>();
+            var count = VisibleCount(players);
+            if (VisibleCount(previous) != count || SpacingAlert(previous) != SpacingAlert(players))
+            {
+                Invalidate();
+                return;
+            }
+
+            // Always retain the latest full snapshot, even for hidden DIFF or rows.
+            int first = count, last = -1;
+            for (int i = 0; i < count; i++)
+            {
+                var before = previous[i];
+                var after = players[i];
+                if (before.JobId == after.JobId && before.Distance == after.Distance &&
+                    (!showLinkDistanceColumn || before.LinkDistance == after.LinkDistance) &&
+                    (!showPlayerNames || anonymousMode || before.Name == after.Name))
+                    continue;
+                first = Math.Min(first, i);
+                last = i;
+            }
+            if (last >= first)
+                Invalidate(new Rectangle(0, HeaderHeight + first * RowHeight - 1,
+                    ClientSize.Width, (last - first + 1) * RowHeight + 2));
+        }
+
+        private bool SpacingAlert(IList<PlayerDistance> rows) =>
+            enableSpacingAlert && rows.Count >= 2 && rows[1].LinkDistance < rows[0].Distance;
+
+        private int VisibleCount(IList<PlayerDistance> rows)
+        {
+            var limit = Math.Min(rows.Count, Math.Min(maximumRows, VisibleRowCapacity()));
+            while (limit > 0 && DisplayDistance(rows[limit - 1].Distance) > maximumDistance)
+                limit--;
+            return limit;
         }
 
         public bool HasActiveAlert
         {
             get
             {
-                var displayedPlayers = players
-                    .Where(player => DisplayDistance(player.Distance) <= maximumDistance)
-                    .Take(maximumRows)
-                    .ToList();
-                var alertCandidates = alertAllPlayers ? displayedPlayers : displayedPlayers.Take(1);
-                var hasDistanceAlert = alertCandidates
-                    .Any(player => (decimal)DisplayDistance(player.Distance) < alertDistance);
-                var hasSpacingAlert = enableSpacingAlert && players.Count >= 2 &&
-                                      players[1].LinkDistance < players[0].Distance;
-                return hasDistanceAlert || hasSpacingAlert;
+                // ReadPlayers returns nearest first. If the first player is outside
+                // either limit, no later player can trigger a distance warning.
+                if (SpacingAlert(players)) return true;
+                if (players.Count == 0) return false;
+                var nearest = DisplayDistance(players[0].Distance);
+                return nearest <= maximumDistance && (decimal)nearest < alertDistance;
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                distanceFont.Dispose();
+                regularNameFont.Dispose();
+                alertNameFont.Dispose();
+                nameFormat.Dispose();
+                numberFormat.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         protected override void WndProc(ref Message message)
@@ -260,13 +314,8 @@ namespace SocialDistance
             using (var titleBrush = new SolidBrush(Color.FromArgb(239, 221, 178)))
                 g.DrawString(Localization.OverlayTitle(language), titleFont, titleBrush, 25, 14);
 
-            var displayedPlayers = players
-                .Where(player => DisplayDistance(player.Distance) <= maximumDistance)
-                .Take(maximumRows)
-                .ToList();
-            var visibleCount = Math.Min(displayedPlayers.Count, VisibleRowCapacity());
-            var spacingAlert = enableSpacingAlert && players.Count >= 2 &&
-                               players[1].LinkDistance < players[0].Distance;
+            var visibleCount = VisibleCount(players);
+            var spacingAlert = SpacingAlert(players);
             if (!narrow && !spacingAlert)
             {
                 using (var countFont = new Font("Segoe UI", 7.7f))
@@ -291,8 +340,8 @@ namespace SocialDistance
 
             using (var columnFont = new Font("Segoe UI Semibold", 6.5f, FontStyle.Bold))
             using (var columnBrush = new SolidBrush(Color.FromArgb(175, 206, 187, 142)))
+            using (var format = new StringFormat { Alignment = StringAlignment.Far })
             {
-                var format = new StringFormat { Alignment = StringAlignment.Far };
                 var selfColumnX = showLinkDistanceColumn ? Width - 121 : Width - 65;
                 g.DrawString("toME", columnFont, columnBrush,
                     new RectangleF(selfColumnX, 29, 52, 14), format);
@@ -302,8 +351,11 @@ namespace SocialDistance
             }
 
             for (var index = 0; index < visibleCount; index++)
-                DrawPlayerRow(g, displayedPlayers[index], HeaderHeight + (index * RowHeight), index,
-                    spacingAlert);
+            {
+                int y = HeaderHeight + index * RowHeight;
+                if (e.ClipRectangle.Bottom > y - 1 && e.ClipRectangle.Top < y + RowHeight)
+                    DrawPlayerRow(g, players[index], y, index, spacingAlert);
+            }
 
             DrawResizeGrip(g);
 
@@ -359,51 +411,34 @@ namespace SocialDistance
             {
                 using (var iconFont = new Font("Segoe UI", 6.4f, FontStyle.Bold))
                 using (var iconText = new SolidBrush(Color.White))
+                using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
-                    var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
                     g.DrawString(job.Abbreviation, iconFont, iconText, iconRect, format);
                 }
             }
 
             var distanceText = DisplayDistance(player.Distance).ToString("0.0") + " " + distanceUnit;
-            using (var distanceFont = new Font("Segoe UI Semibold", 9.3f, FontStyle.Bold))
+            var selfRect = showLinkDistanceColumn
+                ? new RectangleF(Width - 121, y + 8, 52, 24)
+                : new RectangleF(Width - 65, y + 8, 52, 24);
+            if (showPlayerNames)
             {
-                var selfRect = showLinkDistanceColumn
-                    ? new RectangleF(Width - 121, y + 8, 52, 24)
-                    : new RectangleF(Width - 65, y + 8, 52, 24);
-                var linkRect = new RectangleF(Width - 65, y + 8, 52, 24);
-                var nameRight = selfRect.Left - 6;
-                var nameWidth = Math.Max(25, nameRight - 50);
-                var textColor = Color.FromArgb(250, 249, 242);
-
-                if (showPlayerNames)
-                {
-                    using (var nameFont = new Font("Segoe UI Semibold", 9f, isAlert ? FontStyle.Bold : FontStyle.Regular))
-                    {
-                        var nameRect = new RectangleF(50, y + 9, nameWidth, 23);
-                        var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
-                        var displayName = anonymousMode ? "Player " + (index + 1).ToString("00") : player.Name;
-                        DrawShadowedString(g, displayName, nameFont, textColor, nameRect, format);
-                    }
-                }
-
-                var numberFormat = new StringFormat
-                {
-                    Alignment = StringAlignment.Far,
-                    LineAlignment = StringAlignment.Center,
-                    FormatFlags = StringFormatFlags.NoWrap
-                };
-                if (showLinkDistanceColumn)
-                {
-                    DrawShadowedString(g, DisplayDistance(player.LinkDistance).ToString("0.0") + " " + distanceUnit,
-                        distanceFont,
-                        isSpacingAlert ? Color.FromArgb(255, 249, 211) : Color.White,
-                        linkRect, numberFormat);
-                }
-                DrawShadowedString(g, distanceText, distanceFont,
-                    isAlert ? Color.FromArgb(255, 244, 195) : Color.White,
-                    selfRect, numberFormat);
+                var nameWidth = Math.Max(25, selfRect.Left - 56);
+                var nameRect = new RectangleF(50, y + 9, nameWidth, 23);
+                var displayName = anonymousMode ? "Player " + (index + 1).ToString("00") : player.Name;
+                DrawShadowedString(g, displayName, isAlert ? alertNameFont : regularNameFont,
+                    Color.FromArgb(250, 249, 242), nameRect, nameFormat);
             }
+            if (showLinkDistanceColumn)
+            {
+                var linkRect = new RectangleF(Width - 65, y + 8, 52, 24);
+                DrawShadowedString(g, DisplayDistance(player.LinkDistance).ToString("0.0") + " " + distanceUnit,
+                    distanceFont, isSpacingAlert ? Color.FromArgb(255, 249, 211) : Color.White,
+                    linkRect, numberFormat);
+            }
+            DrawShadowedString(g, distanceText, distanceFont,
+                isAlert ? Color.FromArgb(255, 244, 195) : Color.White,
+                selfRect, numberFormat);
         }
 
         private void DrawResizeGrip(Graphics g)
